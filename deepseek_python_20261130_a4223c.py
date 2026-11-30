@@ -48,9 +48,9 @@ CONFIG = {
 
 FILE_EXTENSIONS = ["docx", "pdf", "xlsx"]
 
-# Fields we actually need per version.
-# $select keeps each record small (drops MetaInfo, MediaServiceMetadata, etc.)
-# while preserving every version and the size field.
+# Fields we actually need per version. $select keeps records small
+# (drops MetaInfo, MediaServiceMetadata, etc.) while preserving every
+# version and the size field.
 VERSION_SELECT_FIELDS = (
     "VersionId,VersionLabel,Created,IsCurrentVersion,"
     "File_x005f_x0020_x005f_Size,"
@@ -340,18 +340,12 @@ def get_all_items_from_library(site_url, library_id):
 
 def get_file_version_summary(site_url, list_id, item_id):
     """
-    Fetch ALL versions in one logical (paginated) call with $select to keep
-    each record small, and $top omitted so every version is returned.
+    Read every version from /versions, keyed by VersionLabel.
+    Build { version_label: size_bytes } and total all labels.
 
-    Returns:
-      total_size_bytes  : sum of File_x005f_x0020_x005f_Size across every version
-      version_count     : number of versions
-      current_size_bytes: latest version size
-      first_created     : oldest version Created
-      last_created      : newest version Created
-      first_created_by  : oldest version's creator
-      last_modified_by  : newest version's modifier
-      all_sizes         : sorted oldest→newest list of per-version info
+    3 versions example:
+        {"1.0": 293601280, "2.0": 309329920, "3.0": 314572800}
+        total = 917504000  (sum of the three, NOT current * count)
     """
     try:
         versions_url = (
@@ -369,11 +363,9 @@ def get_file_version_summary(site_url, list_id, item_id):
             "Content-Type": "application/json"
         }
 
-        total_size_bytes = 0
-        version_count = 0
-        all_sizes = []
-
+        versions_by_label = {}
         next_url = versions_url
+
         while next_url:
             resp = requests.get(next_url, headers=headers,
                                 timeout=CONFIG['request_timeout'])
@@ -398,39 +390,53 @@ def get_file_version_summary(site_url, list_id, item_id):
                 break
 
             for v in page:
+                label = str(v.get('VersionLabel', '')).strip()
+                if not label:
+                    label = f"vid_{v.get('VersionId', 0)}"
+
                 raw = v.get('File_x005f_x0020_x005f_Size', 0)
                 if isinstance(raw, dict):
                     raw = raw.get('Value', 0)
-                sz = safe_int_conversion(raw)
+                size = safe_int_conversion(raw)
 
-                # accumulate the sum inline
-                total_size_bytes += sz
-                version_count += 1
-                all_sizes.append({
+                versions_by_label[label] = {
+                    'size': size,
                     'created': v.get('Created', ''),
-                    'size': sz,
-                    'label': v.get('VersionLabel', ''),
                     'is_current': v.get('IsCurrentVersion', False),
-                    'created_by': extract_user_from_claim(v.get('Created_x005f_x0020_x005f_By', '')) or 'N/A',
-                    'modified_by': extract_user_from_claim(v.get('Modified_x005f_x0020_x005f_By', '')) or 'N/A',
-                })
+                    'created_by': extract_user_from_claim(
+                        v.get('Created_x005f_x0020_x005f_By', '')) or 'N/A',
+                    'modified_by': extract_user_from_claim(
+                        v.get('Modified_x005f_x0020_x005f_By', '')) or 'N/A',
+                }
 
-        if version_count == 0:
+        if not versions_by_label:
             return None
 
-        all_sizes.sort(key=lambda x: x['created'])
-        latest = all_sizes[-1]
-        first = all_sizes[0]
+        # TOTAL = sum of each version label's own size
+        total_size_bytes = sum(v['size'] for v in versions_by_label.values())
+        version_count = len(versions_by_label)
+
+        labels_sorted = sorted(
+            versions_by_label.items(),
+            key=lambda kv: kv[1]['created']
+        )
+        first_label, first_info = labels_sorted[0]
+        last_label, last_info = labels_sorted[-1]
+
+        print(f"    [VERIFY id={item_id}] labels={list(versions_by_label.keys())} "
+              f"sizes={[v['size'] for v in versions_by_label.values()]} "
+              f"sum={total_size_bytes}")
 
         return {
+            'versions_by_label': versions_by_label,
+            'labels_sorted': labels_sorted,
             'total_size_bytes': total_size_bytes,
             'version_count': version_count,
-            'current_size_bytes': latest['size'],
-            'first_created': first['created'],
-            'last_created': latest['created'],
-            'first_created_by': first['created_by'],
-            'last_modified_by': latest['modified_by'],
-            'all_sizes': all_sizes,
+            'current_size_bytes': last_info['size'],
+            'first_created': first_info['created'],
+            'last_created': last_info['created'],
+            'first_created_by': first_info['created_by'],
+            'last_modified_by': last_info['modified_by'],
         }
     except Exception as e:
         print(f"    Error getting versions for item {item_id}: {str(e)}")
@@ -482,6 +488,7 @@ def process_single_file(site_url, list_id, item, library_title, output_file):
         file_details = get_file_details_from_item(item)
         summary = get_file_version_summary(site_url, list_id, item_id)
 
+        # No versions — report zero, NOT current size
         if summary is None:
             file_data = {
                 'library': library_title, 'list_id': list_id, 'item_id': item_id,
@@ -508,6 +515,7 @@ def process_single_file(site_url, list_id, item, library_title, output_file):
         total_mb = bytes_to_mb(total_bytes)
 
         savings_data = {}
+        labels_sorted = summary['labels_sorted']
         for keep_n in CONFIG['keep_versions_options']:
             if version_count <= keep_n:
                 delete_count = 0
@@ -515,10 +523,9 @@ def process_single_file(site_url, list_id, item, library_title, output_file):
                 delete_range = 'None (already within limit)'
             else:
                 delete_count = version_count - keep_n
-                delete_bytes = sum(v['size'] for v in summary['all_sizes'][:delete_count])
-                first_del = summary['all_sizes'][0]['label']
-                last_del = summary['all_sizes'][delete_count - 1]['label']
-                delete_range = f"{first_del} to {last_del}"
+                to_delete = labels_sorted[:delete_count]
+                delete_bytes = sum(info['size'] for _, info in to_delete)
+                delete_range = f"{to_delete[0][0]} to {to_delete[-1][0]}"
 
             savings_data[f'Keep_{keep_n}'] = {
                 'delete_count': delete_count,
@@ -555,7 +562,7 @@ def process_single_file(site_url, list_id, item, library_title, output_file):
         short = file_details['file_name'][:30] + "..." if len(file_details['file_name']) > 30 else file_details['file_name']
         icon = "🟢" if file_size_mb > CONFIG['min_file_size_mb'] else "⚪"
         print(f"\n  {icon} {short} [ID:{item_id}] [{file_size_mb:.2f}MB] - "
-              f"{version_count} versions, {total_mb:.2f}MB total (sum of every version)")
+              f"{version_count} labels, total {total_mb:.2f}MB")
         return file_data
     except Exception as e:
         print(f"\n  ❌ Error processing item {item.get('Id')}: {str(e)}")
@@ -818,7 +825,7 @@ def print_global_summary(all_site_stats):
 def main():
     print("="*100)
     print("📊 BULK SITE VERSION HISTORY REPORT GENERATOR")
-    print("(Total version size = Σ File_x005f_x0020_x005f_Size of every version)")
+    print("(Total version size = Σ File_x005f_x0020_x005f_Size per VersionLabel)")
     print("="*100)
 
     global ALLOWED_FILE_EXTENSIONS
