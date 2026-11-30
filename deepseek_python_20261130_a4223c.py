@@ -48,6 +48,16 @@ CONFIG = {
 
 FILE_EXTENSIONS = ["docx", "pdf", "xlsx"]
 
+# Fields we actually need per version.
+# $select keeps each record small (drops MetaInfo, MediaServiceMetadata, etc.)
+# while preserving every version and the size field.
+VERSION_SELECT_FIELDS = (
+    "VersionId,VersionLabel,Created,IsCurrentVersion,"
+    "File_x005f_x0020_x005f_Size,"
+    "Created_x005f_x0020_x005f_By,Modified_x005f_x0020_x005f_By,"
+    "OData__x005f_CheckinComment"
+)
+
 # ============================================================
 # GLOBAL VARIABLES
 # ============================================================
@@ -259,41 +269,6 @@ def format_datetime(datetime_str):
     except:
         return datetime_str
 
-def should_check_versions(file_size_mb):
-    return file_size_mb > CONFIG.get('min_file_size_mb', 200)
-
-def calculate_version_space_savings(versions, keep_last_n):
-    if not versions:
-        return {'total_versions': 0, 'keep_count': 0, 'delete_count': 0,
-                'keep_size_bytes': 0, 'delete_size_bytes': 0, 'space_saved_gb': 0.0,
-                'delete_range': 'N/A', 'created_by': 'N/A', 'modified_by': 'N/A'}
-    sorted_versions = sorted(versions, key=lambda x: x.get('created', ''))
-    total_versions = len(sorted_versions)
-    first_version = sorted_versions[0] if sorted_versions else {}
-    last_version = sorted_versions[-1] if sorted_versions else {}
-    created_by = first_version.get('created_by', 'N/A')
-    modified_by = last_version.get('modified_by', 'N/A')
-    if total_versions <= keep_last_n:
-        keep_count = total_versions
-        delete_count = 0
-        keep_size_bytes = sum(v.get('size', 0) for v in sorted_versions)
-        delete_size_bytes = 0
-        delete_range = 'None (already within limit)'
-    else:
-        keep_count = keep_last_n
-        delete_count = total_versions - keep_last_n
-        keep_versions = sorted_versions[-keep_last_n:]
-        delete_versions = sorted_versions[:-keep_last_n]
-        keep_size_bytes = sum(v.get('size', 0) for v in keep_versions)
-        delete_size_bytes = sum(v.get('size', 0) for v in delete_versions)
-        first_deleted = delete_versions[0].get('version_label', 'unknown') if delete_versions else 'N/A'
-        last_deleted = delete_versions[-1].get('version_label', 'unknown') if delete_versions else 'N/A'
-        delete_range = f"{first_deleted} to {last_deleted}" if first_deleted != 'N/A' else 'N/A'
-    return {'total_versions': total_versions, 'keep_count': keep_count,
-            'delete_count': delete_count, 'keep_size_bytes': keep_size_bytes,
-            'delete_size_bytes': delete_size_bytes, 'space_saved_gb': bytes_to_gb(delete_size_bytes),
-            'delete_range': delete_range, 'created_by': created_by, 'modified_by': modified_by}
-
 def extract_user_from_claim(user_claim):
     if not user_claim:
         return 'N/A'
@@ -363,37 +338,45 @@ def get_all_items_from_library(site_url, library_id):
     return all_items
 
 
-def get_file_versions(site_url, list_id, item_id):
+def get_file_version_summary(site_url, list_id, item_id):
     """
-    Fetch ALL versions in ONE logical call using nometadata Accept header,
-    matching the actual SharePoint output: {"value": [...]}.
+    Fetch ALL versions in one logical (paginated) call with $select to keep
+    each record small, and $top omitted so every version is returned.
 
-    - Reads File_x005f_x0020_x005f_Size per version (string like "18178").
-    - Follows @odata.nextLink so files with 500+ versions are fully read.
-    - No per-version API calls.
+    Returns:
+      total_size_bytes  : sum of File_x005f_x0020_x005f_Size across every version
+      version_count     : number of versions
+      current_size_bytes: latest version size
+      first_created     : oldest version Created
+      last_created      : newest version Created
+      first_created_by  : oldest version's creator
+      last_modified_by  : newest version's modifier
+      all_sizes         : sorted oldest→newest list of per-version info
     """
     try:
         versions_url = (
             f"{site_url}/_api/Web/Lists(guid'{list_id}')"
             f"/items({item_id})/versions"
+            f"?$select={VERSION_SELECT_FIELDS}"
         )
         token = get_current_token()
         if not token:
-            return []
+            return None
 
         headers = {
             "Authorization": f"Bearer {token}",
-            "Accept": "application/json",          # nometadata
+            "Accept": "application/json",
             "Content-Type": "application/json"
         }
 
-        raw_versions = []
-        next_url = versions_url
+        total_size_bytes = 0
+        version_count = 0
+        all_sizes = []
 
+        next_url = versions_url
         while next_url:
             resp = requests.get(next_url, headers=headers,
                                 timeout=CONFIG['request_timeout'])
-
             if resp.status_code == 401:
                 TOKEN_CACHE["token"] = None
                 TOKEN_CACHE["expires"] = 0
@@ -406,46 +389,52 @@ def get_file_versions(site_url, list_id, item_id):
             data = resp.json()
 
             if 'value' in data:
-                raw_versions.extend(data['value'])
+                page = data['value']
                 next_url = data.get('@odata.nextLink') or data.get('odata.nextLink')
             elif 'd' in data and 'results' in data['d']:
-                raw_versions.extend(data['d']['results'])
+                page = data['d']['results']
                 next_url = data.get('d', {}).get('__next')
             else:
                 break
 
-        versions = []
-        for v in raw_versions:
-            # Per-version size — the field is a plain string
-            raw_size = v.get('File_x005f_x0020_x005f_Size', 0)
-            if isinstance(raw_size, dict):
-                raw_size = raw_size.get('Value', 0)
-            size = safe_int_conversion(raw_size)
+            for v in page:
+                raw = v.get('File_x005f_x0020_x005f_Size', 0)
+                if isinstance(raw, dict):
+                    raw = raw.get('Value', 0)
+                sz = safe_int_conversion(raw)
 
-            created_by = 'N/A'
-            cbf = v.get('Created_x005f_x0020_x005f_By', '')
-            if cbf:
-                created_by = extract_user_from_claim(cbf)
+                # accumulate the sum inline
+                total_size_bytes += sz
+                version_count += 1
+                all_sizes.append({
+                    'created': v.get('Created', ''),
+                    'size': sz,
+                    'label': v.get('VersionLabel', ''),
+                    'is_current': v.get('IsCurrentVersion', False),
+                    'created_by': extract_user_from_claim(v.get('Created_x005f_x0020_x005f_By', '')) or 'N/A',
+                    'modified_by': extract_user_from_claim(v.get('Modified_x005f_x0020_x005f_By', '')) or 'N/A',
+                })
 
-            modified_by = 'N/A'
-            mbf = v.get('Modified_x005f_x0020_x005f_By', '')
-            if mbf:
-                modified_by = extract_user_from_claim(mbf)
+        if version_count == 0:
+            return None
 
-            versions.append({
-                'version_id': v.get('VersionId', 0),
-                'version_label': v.get('VersionLabel', ''),
-                'created': v.get('Created', ''),
-                'is_current': v.get('IsCurrentVersion', False),
-                'size': size,
-                'checkin_comment': v.get('OData__x005f_CheckinComment', ''),
-                'created_by': created_by,
-                'modified_by': modified_by
-            })
-        return versions
+        all_sizes.sort(key=lambda x: x['created'])
+        latest = all_sizes[-1]
+        first = all_sizes[0]
+
+        return {
+            'total_size_bytes': total_size_bytes,
+            'version_count': version_count,
+            'current_size_bytes': latest['size'],
+            'first_created': first['created'],
+            'last_created': latest['created'],
+            'first_created_by': first['created_by'],
+            'last_modified_by': latest['modified_by'],
+            'all_sizes': all_sizes,
+        }
     except Exception as e:
         print(f"    Error getting versions for item {item_id}: {str(e)}")
-        return []
+        return None
 
 
 def get_file_details_from_item(item):
@@ -491,81 +480,82 @@ def process_single_file(site_url, list_id, item, library_title, output_file):
             return None
 
         file_details = get_file_details_from_item(item)
-        versions = get_file_versions(site_url, list_id, item_id)
-        version_count = len(versions)
+        summary = get_file_version_summary(site_url, list_id, item_id)
 
-        current_file_size = 0
-        first_version_created_by = 'N/A'
-        last_version_modified_by = 'N/A'
+        if summary is None:
+            file_data = {
+                'library': library_title, 'list_id': list_id, 'item_id': item_id,
+                'file_name': file_details['file_name'], 'file_path': file_details['file_path'],
+                'current_file_size': 0, 'current_file_size_mb': 0.00,
+                'version_count': 0,
+                'first_version_date': 'N/A', 'last_version_date': 'N/A',
+                'total_versions_size': 0, 'total_versions_size_mb': 0.00,
+                'versions_checked': False,
+                'created_formatted': format_datetime(file_details['created']),
+                'modified_formatted': format_datetime(file_details['modified']),
+                'first_version_formatted': 'N/A', 'last_version_formatted': 'N/A',
+                'first_version_created_by': 'N/A', 'last_version_modified_by': 'N/A',
+                'savings_data': {},
+            }
+            if CONFIG.get('output_all_files', True):
+                append_to_report(output_file, file_data)
+            return file_data
 
-        if versions:
-            sorted_versions = sorted(versions, key=lambda x: x.get('created', ''))
-            latest_version = sorted_versions[-1]
-            current_file_size = latest_version.get('size', 0)
-            first_version_created_by = sorted_versions[0].get('created_by', 'N/A')
-            last_version_modified_by = latest_version.get('modified_by', 'N/A')
+        total_bytes = summary['total_size_bytes']
+        version_count = summary['version_count']
+        current_size = summary['current_size_bytes']
+        file_size_mb = bytes_to_mb(current_size)
+        total_mb = bytes_to_mb(total_bytes)
 
-        file_size_mb = bytes_to_mb(current_file_size)
-        check_versions = should_check_versions(file_size_mb)
-
-        # ---- ALWAYS sum every version's size ----
-        total_versions_size = 0
-        for version in versions:
-            total_versions_size += version.get('size', 0)
-
-        first_version_date = 'N/A'
-        last_version_date = 'N/A'
         savings_data = {}
+        for keep_n in CONFIG['keep_versions_options']:
+            if version_count <= keep_n:
+                delete_count = 0
+                delete_bytes = 0
+                delete_range = 'None (already within limit)'
+            else:
+                delete_count = version_count - keep_n
+                delete_bytes = sum(v['size'] for v in summary['all_sizes'][:delete_count])
+                first_del = summary['all_sizes'][0]['label']
+                last_del = summary['all_sizes'][delete_count - 1]['label']
+                delete_range = f"{first_del} to {last_del}"
 
-        if versions:
-            sorted_versions = sorted(versions, key=lambda x: x.get('created', ''))
-            first_version_date = sorted_versions[0].get('created', 'N/A')
-            last_version_date = sorted_versions[-1].get('created', 'N/A')
+            savings_data[f'Keep_{keep_n}'] = {
+                'delete_count': delete_count,
+                'space_saved_gb': bytes_to_gb(delete_bytes),
+                'delete_range': delete_range,
+                'created_by': summary['first_created_by'],
+                'modified_by': summary['last_modified_by'],
+            }
 
-        # ---- Savings policies only above threshold ----
-        if check_versions and versions:
-            for keep_versions in CONFIG['keep_versions_options']:
-                savings = calculate_version_space_savings(versions, keep_versions)
-                savings_data[f'Keep_{keep_versions}'] = {
-                    'delete_count': savings['delete_count'],
-                    'space_saved_gb': savings['space_saved_gb'],
-                    'delete_range': savings['delete_range'],
-                    'created_by': first_version_created_by,
-                    'modified_by': last_version_modified_by
-                }
-
-        if version_count == 0:
-            total_versions_size = current_file_size
+        check_versions = file_size_mb > CONFIG.get('min_file_size_mb', 200)
 
         file_data = {
             'library': library_title, 'list_id': list_id, 'item_id': item_id,
             'file_name': file_details['file_name'], 'file_path': file_details['file_path'],
-            'current_file_size': current_file_size, 'current_file_size_mb': file_size_mb,
+            'current_file_size': current_size, 'current_file_size_mb': file_size_mb,
             'version_count': version_count,
-            'first_version_date': first_version_date, 'last_version_date': last_version_date,
-            'total_versions_size': total_versions_size,
-            'total_versions_size_mb': bytes_to_mb(total_versions_size),
+            'first_version_date': summary['first_created'],
+            'last_version_date': summary['last_created'],
+            'total_versions_size': total_bytes,
+            'total_versions_size_mb': total_mb,
             'versions_checked': check_versions,
             'created_formatted': format_datetime(file_details['created']),
             'modified_formatted': format_datetime(file_details['modified']),
-            'first_version_formatted': format_datetime(first_version_date),
-            'last_version_formatted': format_datetime(last_version_date),
-            'first_version_created_by': first_version_created_by,
-            'last_version_modified_by': last_version_modified_by,
-            'savings_data': savings_data
+            'first_version_formatted': format_datetime(summary['first_created']),
+            'last_version_formatted': format_datetime(summary['last_created']),
+            'first_version_created_by': summary['first_created_by'],
+            'last_version_modified_by': summary['last_modified_by'],
+            'savings_data': savings_data,
         }
 
         if CONFIG.get('output_all_files', True) or check_versions:
             append_to_report(output_file, file_data)
 
-        short = file_details['file_name']
-        short = short[:30] + "..." if len(short) > 30 else short
+        short = file_details['file_name'][:30] + "..." if len(file_details['file_name']) > 30 else file_details['file_name']
         icon = "🟢" if file_size_mb > CONFIG['min_file_size_mb'] else "⚪"
-
         print(f"\n  {icon} {short} [ID:{item_id}] [{file_size_mb:.2f}MB] - "
-              f"{version_count} versions, {bytes_to_mb(total_versions_size):.2f}MB total "
-              f"(sum of all version sizes)")
-
+              f"{version_count} versions, {total_mb:.2f}MB total (sum of every version)")
         return file_data
     except Exception as e:
         print(f"\n  ❌ Error processing item {item.get('Id')}: {str(e)}")
