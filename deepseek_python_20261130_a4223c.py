@@ -34,14 +34,14 @@ CONFIG = {
     "scope": SCOPE,
     "certificate_path": "certificate.pem",
     "private_key_path": "private_key.pem",
-    "min_file_size_mb": 0.001,   # lowered so your small sample file is processed
+    "min_file_size_mb": 200,
     "keep_versions_options": [20, 50, 100],
     "item_range_start": 0,
     "item_range_end": 0,
     "output_all_files": True,
     "include_user_fields": True,
-    "batch_size": 30,
-    "max_workers": 5,
+    "batch_size": 20,
+    "max_workers": 4,
     "request_timeout": 120,
     "output_dir": "reports",
 }
@@ -140,7 +140,7 @@ def get_current_token():
     return get_cached_token()
 
 def make_sharepoint_request(site_url, url, max_retries=2):
-    """Request returning {'d': {'results': [...]}} (verbose) shape."""
+    """Verbose-mode request used for libraries/items listing."""
     for attempt in range(max_retries + 1):
         try:
             token = get_current_token()
@@ -365,54 +365,58 @@ def get_all_items_from_library(site_url, library_id):
 
 def get_file_versions(site_url, list_id, item_id):
     """
-    ONE call to /versions, requesting nometadata so the response is
-    {"value": [...]} — matching the actual SharePoint output.
+    Fetch ALL versions in ONE logical call using nometadata Accept header,
+    matching the actual SharePoint output: {"value": [...]}.
 
-    Each version's size is read from 'File_x005f_x0020_x005f_Size'
-    (a string like "18178"). The caller sums these into total version size.
-
-    No per-version API calls are made.
+    - Reads File_x005f_x0020_x005f_Size per version (string like "18178").
+    - Follows @odata.nextLink so files with 500+ versions are fully read.
+    - No per-version API calls.
     """
     try:
         versions_url = (
             f"{site_url}/_api/Web/Lists(guid'{list_id}')"
             f"/items({item_id})/versions"
         )
-
         token = get_current_token()
         if not token:
             return []
 
         headers = {
             "Authorization": f"Bearer {token}",
-            "Accept": "application/json",          # <-- nometadata -> {"value":[...]}
+            "Accept": "application/json",          # nometadata
             "Content-Type": "application/json"
         }
-        resp = requests.get(versions_url, headers=headers,
-                            timeout=CONFIG['request_timeout'])
 
-        if resp.status_code == 401:
-            TOKEN_CACHE["token"] = None
-            TOKEN_CACHE["expires"] = 0
-            token = get_current_token()
-            headers["Authorization"] = f"Bearer {token}"
-            resp = requests.get(versions_url, headers=headers,
+        raw_versions = []
+        next_url = versions_url
+
+        while next_url:
+            resp = requests.get(next_url, headers=headers,
                                 timeout=CONFIG['request_timeout'])
 
-        resp.raise_for_status()
-        data = resp.json()
+            if resp.status_code == 401:
+                TOKEN_CACHE["token"] = None
+                TOKEN_CACHE["expires"] = 0
+                token = get_current_token()
+                headers["Authorization"] = f"Bearer {token}"
+                resp = requests.get(next_url, headers=headers,
+                                    timeout=CONFIG['request_timeout'])
 
-        # Accept both shapes (nometadata 'value' or verbose 'd'.'results')
-        if 'value' in data:
-            raw_versions = data['value']
-        elif 'd' in data and 'results' in data['d']:
-            raw_versions = data['d']['results']
-        else:
-            return []
+            resp.raise_for_status()
+            data = resp.json()
+
+            if 'value' in data:
+                raw_versions.extend(data['value'])
+                next_url = data.get('@odata.nextLink') or data.get('odata.nextLink')
+            elif 'd' in data and 'results' in data['d']:
+                raw_versions.extend(data['d']['results'])
+                next_url = data.get('d', {}).get('__next')
+            else:
+                break
 
         versions = []
         for v in raw_versions:
-            # The per-version size field. String like "18178".
+            # Per-version size — the field is a plain string
             raw_size = v.get('File_x005f_x0020_x005f_Size', 0)
             if isinstance(raw_size, dict):
                 raw_size = raw_size.get('Value', 0)
@@ -433,7 +437,7 @@ def get_file_versions(site_url, list_id, item_id):
                 'version_label': v.get('VersionLabel', ''),
                 'created': v.get('Created', ''),
                 'is_current': v.get('IsCurrentVersion', False),
-                'size': size,                          # real per-version bytes
+                'size': size,
                 'checkin_comment': v.get('OData__x005f_CheckinComment', ''),
                 'created_by': created_by,
                 'modified_by': modified_by
@@ -504,20 +508,22 @@ def process_single_file(site_url, list_id, item, library_title, output_file):
         file_size_mb = bytes_to_mb(current_file_size)
         check_versions = should_check_versions(file_size_mb)
 
+        # ---- ALWAYS sum every version's size ----
         total_versions_size = 0
+        for version in versions:
+            total_versions_size += version.get('size', 0)
+
         first_version_date = 'N/A'
         last_version_date = 'N/A'
         savings_data = {}
 
-        if check_versions and versions:
+        if versions:
             sorted_versions = sorted(versions, key=lambda x: x.get('created', ''))
             first_version_date = sorted_versions[0].get('created', 'N/A')
             last_version_date = sorted_versions[-1].get('created', 'N/A')
 
-            # TRUE total version size = sum of each version's own size
-            for version in versions:
-                total_versions_size += version.get('size', 0)
-
+        # ---- Savings policies only above threshold ----
+        if check_versions and versions:
             for keep_versions in CONFIG['keep_versions_options']:
                 savings = calculate_version_space_savings(versions, keep_versions)
                 savings_data[f'Keep_{keep_versions}'] = {
@@ -556,19 +562,9 @@ def process_single_file(site_url, list_id, item, library_title, output_file):
         short = short[:30] + "..." if len(short) > 30 else short
         icon = "🟢" if file_size_mb > CONFIG['min_file_size_mb'] else "⚪"
 
-        if check_versions and version_count > 0:
-            first_policy = CONFIG['keep_versions_options'][0]
-            s = savings_data.get(f'Keep_{first_policy}', {})
-            dc = s.get('delete_count', 0)
-            gb = s.get('space_saved_gb', 0)
-            print(f"\n  {icon} {short} [ID:{item_id}] [{file_size_mb:.2f}MB] - "
-                  f"{version_count} versions, {bytes_to_mb(total_versions_size):.2f}MB total", end="")
-            if dc > 0:
-                print(f" | Delete {dc} versions | Save: {gb:.4f}GB")
-            else:
-                print(f" | Created: {first_version_created_by[:20]} | Modified: {last_version_modified_by[:20]}")
-        else:
-            print(f"\n  ⚪ {short} [ID:{item_id}] [{file_size_mb:.2f}MB] - Skip (≤{CONFIG['min_file_size_mb']}MB)")
+        print(f"\n  {icon} {short} [ID:{item_id}] [{file_size_mb:.2f}MB] - "
+              f"{version_count} versions, {bytes_to_mb(total_versions_size):.2f}MB total "
+              f"(sum of all version sizes)")
 
         return file_data
     except Exception as e:
@@ -832,7 +828,7 @@ def print_global_summary(all_site_stats):
 def main():
     print("="*100)
     print("📊 BULK SITE VERSION HISTORY REPORT GENERATOR")
-    print("(Total version size = Σ File_x005f_x0020_x005f_Size of each version)")
+    print("(Total version size = Σ File_x005f_x0020_x005f_Size of every version)")
     print("="*100)
 
     global ALLOWED_FILE_EXTENSIONS
