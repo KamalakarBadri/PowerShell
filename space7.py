@@ -24,9 +24,8 @@ TENANT_ID = "0e439a1f-a497-462b-9e6b-4e582e203607"
 APP_ID = "73efa35d-6188-42d4-b258-838a977eb149"
 SCOPE = "https://geekbyteonline.sharepoint.com/.default"
 
-SITES = [
-    "https://geekbyteonline.sharepoint.com/sites/Team_Site2",
-]
+# Leave empty to be prompted at runtime
+SITES = []
 
 CONFIG = {
     "tenant_id": TENANT_ID,
@@ -57,6 +56,9 @@ csv_writers = {}
 csv_files = {}
 csv_lock = threading.Lock()
 ALLOWED_FILE_EXTENSIONS = None
+
+# Persistent global summary handles (written incrementally per site)
+GLOBAL_SUMMARY = {"path": None, "writer": None, "file": None, "lock": threading.Lock()}
 
 # ============================================================
 # AUTHENTICATION
@@ -285,6 +287,98 @@ def get_item_length(item):
     file_obj = item.get('File', {}) or {}
     return safe_int_conversion(file_obj.get('Length', 0))
 
+def prompt_for_sites():
+    """Interactively collect site URLs when SITES is empty."""
+    print("\n" + "="*100)
+    print("📋 No sites configured in SITES list.")
+    print("Paste one or more SharePoint site URLs, one per line.")
+    print("Press ENTER on an empty line when done.")
+    print("="*100)
+    sites = []
+    while True:
+        try:
+            line = input("Site URL (or ENTER to finish): ").strip()
+        except EOFError:
+            break
+        if not line:
+            break
+        if not line.startswith("http"):
+            print(f"  ⚠️ Skipping invalid URL: {line}")
+            continue
+        sites.append(line.rstrip('/'))
+    return sites
+
+# ============================================================
+# GLOBAL SUMMARY (persistent, appended per site)
+# ============================================================
+
+def init_global_summary():
+    """Create the global summary CSV with headers once at startup."""
+    path = os.path.join(
+        CONFIG['output_dir'],
+        f"Global_Summary_All_Sites_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.csv"
+    )
+    base = ['Site URL', 'Site Prefix', 'Total Files', 'Files Checked',
+            'Current Size (GB)', 'Versions Size (GB)', 'Total Versions',
+            'Item Range Start', 'Item Range End']
+    policy = []
+    for keep in CONFIG['keep_versions_options']:
+        policy.extend([f'Keep_{keep}_Versions_To_Delete',
+                       f'Keep_{keep}_Space_To_Save_(GB)',
+                       f'Keep_{keep}_Files_With_More_Versions'])
+    all_fields = base + policy + ['Site Report File', 'Written At']
+
+    f = open(path, 'w', newline='', encoding='utf-8-sig')
+    w = csv.DictWriter(f, fieldnames=all_fields)
+    w.writeheader()
+    f.flush()
+
+    GLOBAL_SUMMARY['path'] = path
+    GLOBAL_SUMMARY['writer'] = w
+    GLOBAL_SUMMARY['file'] = f
+    print(f"📄 Global summary initialized: {path}")
+    return path
+
+
+def append_site_to_global_summary(site_stats):
+    """Append one site's row to the global summary and flush immediately."""
+    with GLOBAL_SUMMARY['lock']:
+        if GLOBAL_SUMMARY['writer'] is None:
+            return None
+
+        s = site_stats
+        row = {
+            'Site URL': s['site_url'],
+            'Site Prefix': s['site_prefix'],
+            'Total Files': s['total_files'],
+            'Files Checked': s['files_checked'],
+            'Current Size (GB)': f"{bytes_to_gb(s['total_current_size_bytes']):.2f}",
+            'Versions Size (GB)': f"{bytes_to_gb(s['total_versions_size_bytes']):.2f}",
+            'Total Versions': s['total_versions_count'],
+            'Item Range Start': CONFIG.get('item_range_start', 0),
+            'Item Range End': CONFIG.get('item_range_end', 0),
+            'Site Report File': s.get('report_file', ''),
+            'Written At': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        }
+        for keep in CONFIG['keep_versions_options']:
+            row[f'Keep_{keep}_Versions_To_Delete'] = s['total_versions_to_delete_count'].get(keep, 0)
+            row[f'Keep_{keep}_Space_To_Save_(GB)'] = f"{bytes_to_gb(s['total_versions_to_delete_bytes'].get(keep, 0)):.2f}"
+            row[f'Keep_{keep}_Files_With_More_Versions'] = s['files_with_more_versions'].get(keep, 0)
+
+        GLOBAL_SUMMARY['writer'].writerow(row)
+        GLOBAL_SUMMARY['file'].flush()
+        print(f"📄 Global summary updated with site: {s['site_prefix']}")
+        return GLOBAL_SUMMARY['path']
+
+
+def close_global_summary():
+    if GLOBAL_SUMMARY['file']:
+        try:
+            GLOBAL_SUMMARY['file'].close()
+            print(f"📄 Global summary closed: {GLOBAL_SUMMARY['path']}")
+        except:
+            pass
+
 # ============================================================
 # SHAREPOINT DATA RETRIEVAL
 # ============================================================
@@ -309,10 +403,6 @@ def get_all_libraries(site_url):
     return all_libraries
 
 def get_all_items_from_library(site_url, library_id):
-    """
-    Items query with $expand=File so each item includes File.Length
-    (the CURRENT file size) in the same response — no separate /file call.
-    """
     print("    Fetching items from library (with $expand=File)...")
     items_url = (
         f"{site_url}/_api/web/lists(guid'{library_id}')/items"
@@ -343,10 +433,6 @@ def get_all_items_from_library(site_url, library_id):
 
 
 def get_historical_versions(site_url, list_id, item_id):
-    """
-    Historical versions from /items({id})/file/versions.
-    Each record has Size (int) and Length (str).
-    """
     try:
         versions_url = (
             f"{site_url}/_api/Web/Lists(guid'{list_id}')"
@@ -393,7 +479,6 @@ def get_historical_versions(site_url, list_id, item_id):
                 if not label:
                     label = f"vid_{v.get('ID', 0)}"
 
-                # /file/versions returns "Size" (int) and "Length" (str)
                 size = safe_int_conversion(v.get('Size', 0))
                 if size == 0:
                     size = safe_int_conversion(v.get('Length', 0))
@@ -413,7 +498,6 @@ def get_historical_versions(site_url, list_id, item_id):
 
 
 def get_file_details_from_item(item):
-    """File name/path/dates from the item; current size from expanded File."""
     file_name = item.get('FileLeafRef', '')
     if not file_name:
         file_name = item.get('Title', f"Item_{item.get('Id', 0)}")
@@ -470,9 +554,7 @@ def process_single_file(site_url, list_id, item, library_title, output_file):
         current_size = file_details['current_size']
         file_size_mb = bytes_to_mb(current_size)
 
-        # --- size check FIRST using the expanded File.Length ---
         if file_size_mb <= CONFIG.get('min_file_size_mb', 200):
-            # Small file → skip /file/versions entirely
             file_data = {
                 'library': library_title, 'list_id': list_id, 'item_id': item_id,
                 'file_name': file_details['file_name'], 'file_path': file_details['file_path'],
@@ -494,7 +576,6 @@ def process_single_file(site_url, list_id, item, library_title, output_file):
                   f"Skip (≤{CONFIG['min_file_size_mb']}MB, no version fetch)")
             return file_data
 
-        # --- large file → fetch historical versions ---
         historical = get_historical_versions(site_url, list_id, item_id)
 
         historical_total = sum(v['size'] for v in historical.values())
@@ -703,7 +784,6 @@ def process_site(site_url):
                 continue
             valid.append(f)
 
-        # ---- LOCAL PYTHON SORT: largest current size first ----
         valid.sort(key=get_item_length, reverse=True)
         print(f"  Found {len(files)} files, {len(valid)} match filters "
               f"(sorted by current size desc)")
@@ -747,48 +827,12 @@ def process_site(site_url):
     return site_stats
 
 # ============================================================
-# SUMMARY REPORT
+# GLOBAL SUMMARY CONSOLE ROLL-UP
 # ============================================================
-
-def create_summary_report(all_site_stats):
-    summary_file = os.path.join(
-        CONFIG['output_dir'],
-        f"Summary_All_Sites_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.csv"
-    )
-    base = ['Site URL', 'Site Prefix', 'Total Files', 'Files Checked',
-            'Current Size (GB)', 'Versions Size (GB)', 'Total Versions',
-            'Item Range Start', 'Item Range End']
-    policy = []
-    for keep in CONFIG['keep_versions_options']:
-        policy.extend([f'Keep_{keep}_Versions_To_Delete',
-                       f'Keep_{keep}_Space_To_Save_(GB)',
-                       f'Keep_{keep}_Files_With_More_Versions'])
-    all_fields = base + policy + ['Report File']
-
-    with open(summary_file, 'w', newline='', encoding='utf-8-sig') as f:
-        w = csv.DictWriter(f, fieldnames=all_fields)
-        w.writeheader()
-        for s in all_site_stats:
-            row = {
-                'Site URL': s['site_url'], 'Site Prefix': s['site_prefix'],
-                'Total Files': s['total_files'], 'Files Checked': s['files_checked'],
-                'Current Size (GB)': f"{bytes_to_gb(s['total_current_size_bytes']):.2f}",
-                'Versions Size (GB)': f"{bytes_to_gb(s['total_versions_size_bytes']):.2f}",
-                'Total Versions': s['total_versions_count'],
-                'Item Range Start': CONFIG.get('item_range_start', 0),
-                'Item Range End': CONFIG.get('item_range_end', 0)
-            }
-            for keep in CONFIG['keep_versions_options']:
-                row[f'Keep_{keep}_Versions_To_Delete'] = s['total_versions_to_delete_count'].get(keep, 0)
-                row[f'Keep_{keep}_Space_To_Save_(GB)'] = f"{bytes_to_gb(s['total_versions_to_delete_bytes'].get(keep, 0)):.2f}"
-                row[f'Keep_{keep}_Files_With_More_Versions'] = s['files_with_more_versions'].get(keep, 0)
-            row['Report File'] = s.get('report_file', '')
-            w.writerow(row)
-    return summary_file
 
 def print_global_summary(all_site_stats):
     print("\n" + "="*100)
-    print("🌍 GLOBAL SUMMARY - ALL SITES")
+    print("🌍 GLOBAL SUMMARY - ALL SITES (console roll-up)")
     print("="*100)
     total_files = sum(s['total_files'] for s in all_site_stats)
     total_cs = sum(s['total_current_size_bytes'] for s in all_site_stats)
@@ -796,6 +840,7 @@ def print_global_summary(all_site_stats):
     total_v = sum(s['total_versions_count'] for s in all_site_stats)
 
     print(f"\n📊 OVERALL STATISTICS:")
+    print(f"  Total Sites Processed: {len(all_site_stats)}")
     print(f"  Total Files Processed: {total_files}")
     print(f"  Total Versions Found: {total_v}")
     print(f"\n💾 SIZE STATISTICS:")
@@ -823,7 +868,7 @@ def print_global_summary(all_site_stats):
 def main():
     print("="*100)
     print("📊 BULK SITE VERSION HISTORY REPORT GENERATOR")
-    print("(Local sort by File.Length; historical sizes from /file/versions)")
+    print("(Global summary is written incrementally per site)")
     print("="*100)
 
     global ALLOWED_FILE_EXTENSIONS
@@ -831,23 +876,48 @@ def main():
 
     os.makedirs(CONFIG['output_dir'], exist_ok=True)
 
+    # ---- Resolve site list (prompt if empty) ----
+    sites = list(SITES)
+    if not sites:
+        sites = prompt_for_sites()
+        if not sites:
+            print("\n❌ No sites provided. Exiting.")
+            return
+    print(f"\n📌 Sites to process ({len(sites)}):")
+    for s in sites:
+        print(f"  - {s}")
+
     print("\n🔐 Authenticating to SharePoint...")
     if not get_cached_token():
         print("❌ Authentication failed.")
         return
     print("✅ Authentication successful\n")
 
+    # ---- Initialize global summary ONCE (header written now) ----
+    global_summary_path = init_global_summary()
+
     all_site_stats = []
     start_time = time.time()
 
-    for site_url in SITES:
+    for idx, site_url in enumerate(sites, 1):
         print(f"\n{'#'*100}")
-        print(f"📍 SITE: {site_url}")
+        print(f"📍 SITE {idx}/{len(sites)}: {site_url}")
         print(f"{'#'*100}")
-        stats = process_site(site_url)
+
+        try:
+            stats = process_site(site_url)
+        except Exception as e:
+            print(f"\n❌ Site {site_url} failed: {type(e).__name__}: {e}")
+            continue
+
         if stats:
             all_site_stats.append(stats)
+            # ---- Append immediately so a crash later doesn't lose this site ----
+            append_site_to_global_summary(stats)
+
         time.sleep(1)
+
+    close_global_summary()
 
     elapsed = time.time() - start_time
 
@@ -855,14 +925,14 @@ def main():
         print("\n❌ No sites were processed successfully.")
         return
 
-    summary_file = create_summary_report(all_site_stats)
     print_global_summary(all_site_stats)
 
     print(f"\n⏱️ Total processing time: {elapsed:.2f} seconds ({elapsed/60:.2f} minutes)")
     print(f"\n📁 Output Files:")
-    print(f"  - Summary Report: {summary_file}")
+    print(f"  - Global Summary (incremental): {global_summary_path}")
+    print(f"\n  - Per-Site Reports:")
     for s in all_site_stats:
-        if 'report_file' in s:
+        if s.get('report_file'):
             print(f"    • {os.path.basename(s['report_file'])}")
 
     print("\n" + "="*100)
